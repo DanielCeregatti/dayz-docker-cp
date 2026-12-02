@@ -275,6 +275,7 @@ retention — is edited in the panel and stored in the volume.
 | `AUTO_START` | `false` | Start the server once the files are there. |
 | `MAX_UPLOAD_MB` | `64` | Upload limit of the Files page (and of every request). |
 | `TRUSTED_PROXY_IPS` | — | Proxies whose `X-Forwarded-*` headers are honoured. Empty = ignored. |
+| `SESSION_LIFETIME_HOURS` | `12` | Hours a sign-in lasts. *Stay signed in* never expires. |
 | `SESSION_COOKIE_SECURE` | `auto` | `auto` sets the Secure flag on HTTPS requests only. |
 | `PUID` / `PGID` | `1000` | Owner of the bind mount on Linux hosts (`id -u`, `id -g`). |
 | `TZ` | `Europe/Berlin` | Container timezone — schedules and log timestamps follow it. |

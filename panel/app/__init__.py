@@ -15,10 +15,11 @@ import platform
 import shutil
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from flask import Flask, has_request_context, jsonify, render_template, request
-from flask.sessions import SecureCookieSessionInterface
+from flask.sessions import SecureCookieSession, SecureCookieSessionInterface
+from itsdangerous import BadSignature, SignatureExpired
 
 from . import auth
 from .config import Settings
@@ -62,6 +63,18 @@ _BLUEPRINTS = (
 )
 
 
+# Browsers cap a cookie at 400 days (Chrome since 2022), so a session that never
+# expires is one whose cookie is pushed 400 days out again every day it is used.
+STAY_SIGNED_IN_COOKIE_LIFETIME = timedelta(days=400)
+STAY_SIGNED_IN_REFRESH = timedelta(days=1)
+
+
+class PanelSession(SecureCookieSession):
+    """The cookie session, plus when its cookie was signed (None for a new one)."""
+
+    signed_at: datetime | None = None
+
+
 class AdaptiveSessionInterface(SecureCookieSessionInterface):
     """Session cookie whose Secure flag can follow the actual request scheme.
 
@@ -70,13 +83,66 @@ class AdaptiveSessionInterface(SecureCookieSessionInterface):
     the cookie travels unprotected behind a TLS proxy. "auto" resolves this per
     request -- correct in both deployments, provided TRUSTED_PROXY_IPS names the
     proxy so that request.is_secure reflects X-Forwarded-Proto.
+
+    A session signed in with "Stay signed in" (auth.STAY_SIGNED_IN) never
+    expires; every other one ends SESSION_LIFETIME_HOURS after it was signed.
     """
+
+    session_class = PanelSession
 
     def get_cookie_secure(self, app: Flask) -> bool:
         mode = app.config.get("SESSION_COOKIE_SECURE_MODE", "auto")
         if mode == "auto":
             return has_request_context() and request.is_secure
         return mode == "true"
+
+    def open_session(self, app: Flask, request) -> PanelSession | None:
+        """Flask's own, except that a stay-signed-in cookie is accepted at any age.
+
+        Flask refuses every cookie older than PERMANENT_SESSION_LIFETIME. Which
+        session asked to stay is in its contents, so an expired cookie is read
+        anyway and kept if it carries the flag. itsdangerous raises
+        SignatureExpired only once the signature has checked out, so nothing
+        is read from a cookie this key did not sign.
+        """
+        serializer = self.get_signing_serializer(app)
+        if serializer is None:
+            return None
+        value = request.cookies.get(self.get_cookie_name(app))
+        if not value:
+            return self.session_class()
+        max_age = int(app.permanent_session_lifetime.total_seconds())
+        try:
+            data, signed_at = serializer.loads(value, max_age=max_age, return_timestamp=True)
+        except SignatureExpired as expired:
+            data = serializer.load_payload(expired.payload)
+            signed_at = expired.date_signed
+            if not (isinstance(data, dict) and data.get(auth.STAY_SIGNED_IN)):
+                return self.session_class()
+        except BadSignature:
+            return self.session_class()
+        session = self.session_class(data)
+        session.signed_at = signed_at
+        return session
+
+    def get_expiration_time(self, app: Flask, session) -> datetime | None:
+        if session.get(auth.STAY_SIGNED_IN):
+            return datetime.now(timezone.utc) + STAY_SIGNED_IN_COOKIE_LIFETIME
+        return super().get_expiration_time(app, session)
+
+    def should_set_cookie(self, app: Flask, session) -> bool:
+        """Re-send a stay-signed-in cookie once a day, to push its expiry out.
+
+        Not on every request, which is Flask's way for a permanent session: the
+        dashboard polls, and a poll answered just after a form post would put
+        back the cookie from before the post, and with it lose the flash message.
+        """
+        if session.modified:
+            return True
+        if session.get(auth.STAY_SIGNED_IN):
+            signed_at = getattr(session, "signed_at", None)
+            return signed_at is None or datetime.now(timezone.utc) - signed_at > STAY_SIGNED_IN_REFRESH
+        return super().should_set_cookie(app, session)
 
 
 def create_app() -> Flask:

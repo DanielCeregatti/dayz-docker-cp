@@ -11,7 +11,7 @@ from __future__ import annotations
 import hmac
 import logging
 
-from flask import Blueprint, current_app, flash, redirect, render_template, request, url_for
+from flask import Blueprint, current_app, flash, redirect, render_template, request, session, url_for
 from flask_login import UserMixin, current_user, login_required, login_user, logout_user
 from flask_wtf import FlaskForm
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -27,6 +27,10 @@ bp = Blueprint("auth", __name__)
 
 # Flask-Login needs a stable identifier. There is only ever one account.
 ADMIN_USER_ID = "admin"
+
+# Session key of a sign-in with "Stay signed in" ticked: the session interface
+# (AdaptiveSessionInterface) never expires a session that carries it.
+STAY_SIGNED_IN = "_stay_signed_in"
 
 
 class AdminUser(UserMixin):
@@ -78,7 +82,19 @@ def login():
     form = LoginForm()
     if form.validate_on_submit():
         if _credentials_valid(form.username.data or "", form.password.data or ""):
-            login_user(AdminUser(form.username.data), remember=bool(form.remember.data))
+            stay = bool(form.remember.data)
+            login_user(AdminUser(form.username.data), remember=stay)
+            # Flask-Login's remember cookie alone lasted one request past
+            # SESSION_LIFETIME_HOURS: it restores the user into a session
+            # without the identifier "strong" session protection checks, and
+            # the next request signs out. A permanent session is also one that
+            # protection only marks non-fresh when the address or browser
+            # changes, rather than ending it.
+            session.permanent = stay
+            if stay:
+                session[STAY_SIGNED_IN] = True
+            else:
+                session.pop(STAY_SIGNED_IN, None)
             log.info("Sign-in succeeded for %r from %s", form.username.data, request.remote_addr)
             record("auth.login", form.username.data or "")
             return redirect(_safe_next_target())
@@ -97,6 +113,8 @@ def login():
 def logout():
     record("auth.logout", current_user.get_id() or "")
     logout_user()
+    session.pop(STAY_SIGNED_IN, None)
+    session.permanent = False
     flash("You have been signed out.", "success")
     return redirect(url_for("auth.login"))
 
